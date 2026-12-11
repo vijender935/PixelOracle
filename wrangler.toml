@@ -29,6 +29,7 @@ max_batch_timeout = 1
 max_retries = 5
 retry_delay = 10
 max_concurrency = 8
+dead_letter_queue = "ai-images-process-dlq"
 
 [triggers]
 crons = ["*/10 * * * *", "0 0 * * *"]
