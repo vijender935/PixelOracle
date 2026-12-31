@@ -1,6 +1,3 @@
--- Additive migration for the existing PixelOracle `images` table.
--- Safe to run on the live ai-images-catalog database. Does not drop or rewrite rows.
-
 ALTER TABLE images ADD COLUMN short_caption TEXT;
 ALTER TABLE images ADD COLUMN outfit TEXT;
 ALTER TABLE images ADD COLUMN pose TEXT;

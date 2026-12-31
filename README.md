@@ -1,89 +1,84 @@
-# PixelOracle (`pixeloracle`)
+# PixelOracle
 
-Cloudflare Worker for an AI image catalog: R2 storage, structured vision metadata, dual-vector search, D1, Queues, and Vectorize. Search quality follows the OmniRecall design (structured fields, visual + metadata vectors, hybrid RRF, image-to-image search, MCP tools) while staying fully on Cloudflare.
+Cloudflare Worker `pixeloracle` catalogs images from R2, writes structured vision metadata to D1, stores metadata and visual vectors in Vectorize, and serves HTTP plus MCP search.
+
+## Features
+
+- Queue-based image processing for JPEG, PNG, WebP, and GIF files up to 4 MB.
+- Vision model `@cf/meta/llama-3.2-11b-vision-instruct` returns `description`, `short_caption`, `tags`, `outfit`, `pose`, `expression`, `setting`, `lighting`, `mood`, and `nsfw_level` (`safe`, `suggestive`, `explicit`). JSON is parsed from raw or fenced output; prose falls back to a description with `nsfw_level` `safe`.
+- Metadata embeddings use `@cf/baai/bge-base-en-v1.5` (768 dimensions) over caption, tags, and attributes.
+- Visual embeddings use `@cf/google/embeddinggemma-2` (768 dimensions) for images and text queries.
+- Search modes: `metadata`, `visual`, and `hybrid`. Default mode is `hybrid`. Hybrid fusion uses weighted reciprocal rank fusion with visual weight `0.7`, metadata weight `0.3`, and `k=60`.
+- Optional `min_score`, `tags` (all listed tags must match), and `nsfw_level` filters. Results with `nsfw_level` `explicit` are excluded unless `include_explicit=true`.
+- Image-to-image search by catalog `id`/`r2_key` or by uploaded image bytes.
+- MCP Streamable HTTP tools at `/mcp`, rate limited to 30 requests per client IP per 60 seconds.
+- Admin endpoints require `Authorization: Bearer <API_SECRET>`. If `API_SECRET` is unset, those endpoints return HTTP 503.
+- The Worker adds missing D1 columns at runtime. Schema version written by processing is `2`.
 
 ## Bindings
 
-- **AI** – Workers AI
-  - Vision: `@cf/meta/llama-3.2-11b-vision-instruct` (structured JSON)
-  - Metadata vectors: `@cf/baai/bge-base-en-v1.5` (768-d, existing `ai-images-index`)
-  - Visual vectors: `@cf/google/embeddinggemma-2` (768-d multimodal space, new `ai-images-visual`)
-- **DB** – D1 database `ai-images-catalog` (`database_id` unchanged: `2caa9097-c3b2-43f0-90b4-2db424b90fd6`)
-- **IMAGES** – R2 bucket (`ai-images`)
-- **VECTORIZE** – metadata index (`ai-images-index`, 768, cosine)
-- **VECTORIZE_VISUAL** – visual index (`ai-images-visual`, 768, cosine)
-- **PROCESS_QUEUE** – Queue (`ai-images-process`, DLQ: `ai-images-process-dlq`)
+| Binding | Resource |
+|---------|----------|
+| `AI` | Workers AI |
+| `DB` | D1 database `ai-images-catalog` (`database_id` `2caa9097-c3b2-43f0-90b4-2db424b90fd6`) |
+| `IMAGES` | R2 bucket `ai-images` |
+| `VECTORIZE` | Vectorize index `ai-images-index` |
+| `VECTORIZE_VISUAL` | Vectorize index `ai-images-visual` |
+| `PROCESS_QUEUE` | Queue `ai-images-process` (dead letter queue `ai-images-process-dlq`) |
 
-Visual and metadata vectors live in separate indexes so the two embedding spaces never mix. Both models happen to emit 768 dimensions; they are still different spaces.
+## Secrets and environment
 
-## Search
+| Name | Required | Use |
+|------|----------|-----|
+| `API_SECRET` | Yes, for admin/write endpoints | Bearer token for `/enqueue`, `/drain`, `/process`, `/r2`, and `/backfill` |
 
-`GET /search?q=` defaults to **hybrid** mode:
+## Crons
 
-- `mode=metadata` – BGE embedding of caption/tags/attributes
-- `mode=visual` – EmbeddingGemma 2 text query against image vectors
-- `mode=hybrid` – weighted reciprocal rank fusion, visual `0.7`, metadata `0.3`, `k=60`
+| Schedule | Job |
+|----------|-----|
+| `*/10 * * * *` | Reset stale `queued`/`processing` rows older than 30 minutes, then queue up to 40 `pending`/`error` rows |
+| `0 0 * * *` | Scan R2 and queue new or changed supported images |
 
-Optional query params: `topK` (1-30), `min_score`, `tags` (comma-separated, all must match), `nsfw_level`, `include_explicit=true`. Explicit images are excluded unless opted in. Legacy rows with no `nsfw_level` still appear.
+Ready rows whose R2 etag is unchanged are skipped by the daily scan. Backfill is not started by either cron.
 
-Image-to-image:
+## HTTP endpoints
 
-- `GET /search/image?id=` or `?key=`
-- `POST /search/image` with multipart `image` or a raw image body
+| Method | Path | Auth | Behavior |
+|--------|------|------|----------|
+| GET | `/` or `/health` | Public | Status, schema version, search modes, MCP path, binding presence |
+| GET | `/progress` | Public | Status counts, `upgraded`, `pending_backfill` |
+| GET | `/images` | Public | List D1 rows. Query: `limit` (1-100, default 20), `offset`, `status` |
+| GET | `/search` | Public | Query: `q` (required), `mode` (`metadata`/`visual`/`hybrid`, default `hybrid`), `topK` or `top_k` (1-30, default 5), `min_score`, `tags` or `tag`, `nsfw_level`, `include_explicit` |
+| GET | `/search/image` | Public | Image-to-image search. Query: `id` or `key`/`r2_key`, plus `topK`, `min_score`, `tags`, `nsfw_level`, `include_explicit` |
+| POST | `/search/image` | Public | Image-to-image search from multipart field `image` or `file`, or a raw image body |
+| GET | `/image` | Public | Stream an R2 object. Query: `key` |
+| GET | `/image-link` | Public | JSON link for a catalog image. Query: `id` or `key`/`r2_key` |
+| POST | `/mcp` | Public, rate limited | MCP Streamable HTTP |
+| POST | `/enqueue` | Bearer | Scan R2 and queue unprocessed or changed images |
+| POST | `/drain` | Bearer | Queue `pending`/`error` rows. Query: `limit` (1-100, default 40) |
+| POST | `/process` | Bearer | Process one image. Body: `{"r2_key":"..."}` or omit to take the next pending/error row |
+| POST | `/backfill` | Bearer | Queue ready/error rows with `schema_version` below 2. Query: `limit` (1-100, default 25) |
+| GET | `/r2` | Bearer | List up to 1000 R2 objects |
 
-## MCP
+`/search` returns `query`, `mode`, `topK`, `results`, `matches`, and `images`.
 
-Streamable HTTP endpoint: `POST /mcp`
+## MCP tools
 
-Tools:
+Endpoint: `/mcp`
 
-- `search_images`
-- `search_by_image`
-- `get_image_link`
+| Tool | Inputs | Behavior |
+|------|--------|----------|
+| `search_images` | `query`, optional `top_k`, `mode`, `min_score`, `tags`, `nsfw_level`, `include_explicit` | Same retrieval as `GET /search` |
+| `search_by_image` | `id` or `r2_key` or `image_base64`, optional `top_k`, `include_explicit` | Visual similarity search |
+| `get_image_link` | `id` or `r2_key` | Returns `id`, `r2_key`, `image_url`, `content_type` |
 
-MCP requests are rate limited to 30 calls per minute per client IP (best-effort, per isolate).
+## Pre-merge setup
 
-## Auth
-
-`API_SECRET` is **required** for write/admin endpoints. If it is unset, those endpoints fail closed with HTTP 503.
-
-```bash
-npx wrangler secret put API_SECRET
-```
-
-Send `Authorization: Bearer <API_SECRET>` on `/enqueue`, `/drain`, `/process`, `/r2`, and `/backfill`.
-
-## Endpoints
-
-| Method | Path | Auth | Description |
-|--------|------|------|-------------|
-| GET | `/` or `/health` | Public | Health, bindings, schema version |
-| GET | `/progress` | Public | Status counts and backfill remainder |
-| GET | `/images` | Public | List D1 rows, including structured fields |
-| GET | `/search?q=&mode=&topK=&min_score=&tags=&nsfw_level=&include_explicit=` | Public | Hybrid/metadata/visual search |
-| GET | `/search/image?id=` or `?key=` | Public | Image-to-image search from a catalog image |
-| POST | `/search/image` | Public | Image-to-image search from an upload |
-| GET | `/image?key=` | Public | Stream a private R2 image |
-| GET | `/image-link?id=` or `?key=` | Public | JSON link for a catalog image |
-| POST | `/mcp` | Public + rate limit | MCP tools |
-| POST | `/enqueue` | Bearer | Scan R2 and queue new/changed images |
-| POST | `/drain?limit=40` | Bearer | Re-queue pending/error rows |
-| POST | `/process` | Bearer | Process one image |
-| POST | `/backfill?limit=25` | Bearer | Reprocess existing rows into schema v2 |
-| GET | `/r2` | Bearer | List raw R2 objects |
-
-`/search` still accepts the original `q` and `topK` parameters and still returns `matches` and `images`.
-
-## Required setup before merge/deploy
-
-Workers Builds deploys `main` automatically. Create the new Vectorize index **before** merging, or the deploy will fail because `VECTORIZE_VISUAL` is missing.
+Create the visual index before merging. Deploy binds `VECTORIZE_VISUAL` to `ai-images-visual`.
 
 ```bash
-# 1. Visual index (768-d cosine, same width as EmbeddingGemma 2 default output)
 npx wrangler vectorize create ai-images-visual --dimensions=768 --metric=cosine
 
-# 2. Metadata indexes for filtering. Create these before backfill upserts.
-#    Existing ai-images-index vectors only become filterable after they are re-upserted.
 npx wrangler vectorize create-metadata-index ai-images-index --property-name=nsfw_level --type=string
 npx wrangler vectorize create-metadata-index ai-images-index --property-name=r2_key --type=string
 npx wrangler vectorize create-metadata-index ai-images-visual --property-name=nsfw_level --type=string
@@ -91,64 +86,37 @@ npx wrangler vectorize create-metadata-index ai-images-visual --property-name=r2
 npx wrangler vectorize create-metadata-index ai-images-visual --property-name=pose --type=string
 npx wrangler vectorize create-metadata-index ai-images-visual --property-name=setting --type=string
 
-# 3. D1 structured columns. The Worker also adds missing columns at runtime.
 npx wrangler d1 migrations apply ai-images-catalog --remote
-# If the name lookup fails, apply by id:
-# npx wrangler d1 migrations apply 2caa9097-c3b2-43f0-90b4-2db424b90fd6 --remote
 
-# 4. Required admin secret
 npx wrangler secret put API_SECRET
 ```
 
-Equivalent Cloudflare CLI (`cf`) commands:
+If the D1 name lookup fails:
 
 ```bash
-cf vectorize create ai-images-visual --dimensions 768 --metric cosine
-cf vectorize metadata-indexes create ai-images-index --property-name nsfw_level --index-type string
-cf vectorize metadata-indexes create ai-images-visual --property-name nsfw_level --index-type string
-cf d1 migrations apply 2caa9097-c3b2-43f0-90b4-2db424b90fd6
+npx wrangler d1 migrations apply 2caa9097-c3b2-43f0-90b4-2db424b90fd6 --remote
 ```
 
-If the D1 migration reports a duplicate column, the Worker already added that column at runtime. That is safe; the catalog stays intact.
+The migration file is `migrations/0001_structured_metadata.sql`. It adds `short_caption`, `outfit`, `pose`, `expression`, `setting`, `lighting`, `mood`, `nsfw_level`, `schema_version`, `visual_embedding_id`, and `metadata_text`.
 
-## Backfill (manual, after deploy)
+## Post-merge setup
 
-Do **not** run this until the visual index exists and the new Worker is live. The daily cron and `/drain` do **not** rewrite the ~3,938 already-ready images.
+1. Confirm `GET /health` reports `VECTORIZE_VISUAL: true` and `schema_version: 2`.
+2. Reprocess existing rows with backfill. Repeat until `remaining` is `0`.
 
 ```bash
-# Queue the next batch of legacy rows. Repeat until remaining is 0.
 curl -X POST "https://<worker-host>/backfill?limit=25" \
   -H "Authorization: Bearer $API_SECRET"
 
 curl "https://<worker-host>/progress"
 ```
 
-Backfill is idempotent (`schema_version = 2` rows are skipped) and resumable (each call takes the next unfinished batch). Failed rows move to `error` and can be retried with `/drain` or another `/backfill`.
-
-## Cost estimate per 1,000 images
-
-Workers AI prices from the Cloudflare pricing page:
-
-| Step | Model | Assumption | Cost / 1,000 images |
-|------|--------|------------|---------------------|
-| Vision JSON | Llama 3.2 11B Vision | ~1,200 input tokens/image (image + prompt), ~350 output tokens | ~$0.30 |
-| Metadata embed | BGE base | ~250 tokens of caption+tags+attributes | ~$0.02 |
-| Visual embed | EmbeddingGemma 2 | ~260 tokens/image | ~$0.0004 |
-
-**About $0.32 per 1,000 images**, or roughly **$1.25** to backfill 3,938 images. Image token counts vary with resolution; treat this as an estimate, not a quote. The free 10,000 Neurons/day allocation is not subtracted.
-
-## Local development
+## Local commands
 
 ```bash
 npm install
 npm test
 npm run typecheck
 npx wrangler dev
+npx wrangler deploy
 ```
-
-## Deploy
-
-1. Complete the setup commands above.
-2. Merge the PR (Workers Builds deploys `main`) or run `npx wrangler deploy`.
-3. Confirm `/health` shows `VECTORIZE_VISUAL: true`.
-4. Run `/backfill` yourself when you are ready. This repository change does not start a backfill.

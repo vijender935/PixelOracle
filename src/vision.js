@@ -90,7 +90,6 @@ export function extractJsonObject(text) {
         const parsed = JSON.parse(repaired);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
       } catch {
-        // Keep trying looser candidates.
       }
     }
   }
