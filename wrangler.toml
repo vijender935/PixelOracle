@@ -1,4 +1,4 @@
-name = "ai-images-pilot"
+name = "pixeloracle"
 main = "src/index.js"
 compatibility_date = "2025-05-01"
 
