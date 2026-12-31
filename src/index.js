@@ -365,7 +365,7 @@ export default {
       if (path === '/' || path === '/health') {
         return json({
           status: 'ok',
-          worker: 'ai-images-pilot',
+          worker: 'pixeloracle',
           queue: QUEUE_NAME,
           auth_enabled: Boolean(env.API_SECRET),
           bindings: {
