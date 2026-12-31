@@ -1,14 +1,16 @@
 name = "pixeloracle"
 main = "src/index.js"
-compatibility_date = "2025-05-01"
+compatibility_date = "2026-06-11"
+compatibility_flags = ["nodejs_compat"]
 
 [ai]
 binding = "AI"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "ai-images-db"
+database_name = "ai-images-catalog"
 database_id = "2caa9097-c3b2-43f0-90b4-2db424b90fd6"
+migrations_dir = "migrations"
 
 [[r2_buckets]]
 binding = "IMAGES"
@@ -17,6 +19,10 @@ bucket_name = "ai-images"
 [[vectorize]]
 binding = "VECTORIZE"
 index_name = "ai-images-index"
+
+[[vectorize]]
+binding = "VECTORIZE_VISUAL"
+index_name = "ai-images-visual"
 
 [[queues.producers]]
 binding = "PROCESS_QUEUE"
